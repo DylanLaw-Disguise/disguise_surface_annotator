@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Spikemarks Live</title>
+    <style>
+        * { margin: 0; padding: 0; }
+        body, html {
+            width: 100%; height: 100%;
+            background: transparent;
+            overflow: hidden;
+        }
+        #c {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            object-fit: contain;
+        }
+    </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ── Setup ────────────────────────────────────────────────────────────
+const canvas  = document.getElementById('c');
+const params  = new URLSearchParams(location.search);
+const useGlow = params.get('glow') !== '0'; // ?glow=0 to disable
+
+// ── WebGL Glow Shader ────────────────────────────────────────────────
+const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: false });
+let renderFrame;
+
+if (gl) {
+    const VS = `
+        attribute vec2 a_pos;
+        varying vec2 v_uv;
+        void main() {
+            v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+            gl_Position = vec4(a_pos, 0.0, 1.0);
+        }
+    `;
+
+    // Two-radius neon bloom: tight inner halo + wide soft glow
+    const FS = `
+        precision mediump float;
+        uniform sampler2D u_tex;
+        uniform vec2      u_res;
+        uniform float     u_glow;
+        varying vec2 v_uv;
+
+        void main() {
+            vec4 c = texture2D(u_tex, v_uv);
+
+            if (u_glow < 0.5) {
+                gl_FragColor = c;
+                return;
+            }
+
+            vec2 p = 1.0 / u_res;
+
+            // Inner bloom — 4px cross + diagonals
+            vec4 b1 = vec4(0.0);
+            b1 += texture2D(u_tex, v_uv + vec2(-4.0,  0.0) * p) * 0.20;
+            b1 += texture2D(u_tex, v_uv + vec2( 4.0,  0.0) * p) * 0.20;
+            b1 += texture2D(u_tex, v_uv + vec2( 0.0, -4.0) * p) * 0.20;
+            b1 += texture2D(u_tex, v_uv + vec2( 0.0,  4.0) * p) * 0.20;
+            b1 += texture2D(u_tex, v_uv + vec2(-3.0, -3.0) * p) * 0.08;
+            b1 += texture2D(u_tex, v_uv + vec2( 3.0, -3.0) * p) * 0.08;
+            b1 += texture2D(u_tex, v_uv + vec2(-3.0,  3.0) * p) * 0.08;
+            b1 += texture2D(u_tex, v_uv + vec2( 3.0,  3.0) * p) * 0.08;
+
+            // Outer soft glow — 12px cross
+            vec4 b2 = vec4(0.0);
+            b2 += texture2D(u_tex, v_uv + vec2(-12.0,   0.0) * p) * 0.25;
+            b2 += texture2D(u_tex, v_uv + vec2( 12.0,   0.0) * p) * 0.25;
+            b2 += texture2D(u_tex, v_uv + vec2(  0.0, -12.0) * p) * 0.25;
+            b2 += texture2D(u_tex, v_uv + vec2(  0.0,  12.0) * p) * 0.25;
+            b2 += texture2D(u_tex, v_uv + vec2( -8.0,  -8.0) * p) * 0.15;
+            b2 += texture2D(u_tex, v_uv + vec2(  8.0,  -8.0) * p) * 0.15;
+            b2 += texture2D(u_tex, v_uv + vec2( -8.0,   8.0) * p) * 0.15;
+            b2 += texture2D(u_tex, v_uv + vec2(  8.0,   8.0) * p) * 0.15;
+
+            // Composite: original + inner glow + outer glow
+            vec4 result = c;
+            result.rgb += b1.rgb * b1.a * 0.75;   // tight neon halo
+            result.rgb += b2.rgb * b2.a * 0.40;   // wide soft bloom
+            result.a    = max(c.a, max(b1.a * 0.55, b2.a * 0.30));
+
+            gl_FragColor = clamp(result, 0.0, 1.0);
+        }
+    `;
+
+    function compileShader(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER,   VS));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    // Full-screen quad (two triangles)
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER,
+        new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]),
+        gl.STATIC_DRAW);
+    const posLoc = gl.getAttribLocation(prog, 'a_pos');
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const texLoc  = gl.getUniformLocation(prog, 'u_tex');
+    const resLoc  = gl.getUniformLocation(prog, 'u_res');
+    const glowLoc = gl.getUniformLocation(prog, 'u_glow');
+    gl.uniform1i(texLoc,  0);
+    gl.uniform1f(glowLoc, useGlow ? 1.0 : 0.0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    // Transparent placeholder
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+        new Uint8Array([0,0,0,0]));
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    renderFrame = function(img) {
+        const w = img.naturalWidth  || img.width  || 1920;
+        const h = img.naturalHeight || img.height || 1080;
+        if (canvas.width !== w || canvas.height !== h) {
+            canvas.width  = w;
+            canvas.height = h;
+            gl.viewport(0, 0, w, h);
+            gl.uniform2f(resLoc, w, h);
+        }
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+    };
+
+} else {
+    // ── Canvas 2D fallback (no WebGL) ──────────────────────────────────
+    const ctx = canvas.getContext('2d');
+    renderFrame = function(img) {
+        const w = img.naturalWidth  || img.width  || window.innerWidth;
+        const h = img.naturalHeight || img.height || window.innerHeight;
+        canvas.width  = w;
+        canvas.height = h;
+        ctx.clearRect(0, 0, w, h);
+        if (useGlow) {
+            ctx.filter     = 'blur(5px) saturate(2) brightness(1.4)';
+            ctx.globalAlpha = 0.55;
+            ctx.drawImage(img, 0, 0);
+            ctx.filter     = 'none';
+            ctx.globalAlpha = 1;
+        }
+        ctx.drawImage(img, 0, 0);
+    };
+}
+
+// ── Image helpers ────────────────────────────────────────────────────
+let _rafPending  = false;
+let _pendingBitmap = null;
+
+function displayBlob(blob) {
+    // Decode off the main thread; if a newer frame arrives before RAF fires, discard the older bitmap
+    createImageBitmap(blob).then(function(bitmap) {
+        if (_pendingBitmap) _pendingBitmap.close(); // drop stale frame
+        _pendingBitmap = bitmap;
+        if (!_rafPending) {
+            _rafPending = true;
+            requestAnimationFrame(function() {
+                _rafPending = false;
+                var bm = _pendingBitmap;
+                _pendingBitmap = null;
+                if (bm) { renderFrame(bm); bm.close(); }
+            });
+        }
+    });
+}
+
+function displayURL(src) {
+    const img = new Image();
+    img.onload = function() { renderFrame(img); };
+    img.src = src;
+}
+
+// ── WebSocket live stream ────────────────────────────────────────────
+function connectWS() {
+    try {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws    = new WebSocket(proto + '//' + location.host + '/live?role=viewer');
+        ws.binaryType = 'blob';
+
+        ws.onmessage = function(e) {
+            if (e.data instanceof Blob) displayBlob(e.data);
+            else displayURL(e.data);
+        };
+
+        ws.onclose = function() { setTimeout(connectWS, 2000); };
+        ws.onerror = function() {};
+    } catch(e) {
+        setTimeout(connectWS, 2000);
+    }
+}
+
+// ── Fallback: PNG polling (catches up if WS was down) ───────────────
+function poll() {
+    fetch('/metadata')
+        .then(function(r) { return r.json(); })
+        .then(function(d) { displayURL(d.imageUrl); })
+        .catch(function() {});
+}
+
+connectWS();
+setInterval(poll, 5000); // safety net — keeps in sync even if WS missed a frame
+</script>
+</body>
+</html>
